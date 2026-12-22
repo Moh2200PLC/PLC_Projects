@@ -2,7 +2,7 @@
 PLC projects in Siemens TIA Portal and Beckhoff TwinCAT 3 – automation technology student at EK Copenhagen.
 
 ## Projects
-- P2 – ProcesRegulering / Process Control
+- [P2 – ProcesRegulering / Process Control](Procesregulering-2)
 
 ### Software
 
