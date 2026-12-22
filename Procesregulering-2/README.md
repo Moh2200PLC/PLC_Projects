@@ -8,4 +8,7 @@ PLC control of a Festo MPS PA Compact Workstation with PID regulation.
 
 **Highlights**
 - PID control and tuning
-- Testing the program with PLCSIM before running it on the real system
+- Custom PID function block in SCL with anti-windup and bumpless manual/auto transfer
+- Control of level, flow, pressure and temperature, plus cascade control (level/flow)
+- Step sequence with alarms and process stop, operated from an HMI
+- Tested in PLCSIM and on the real system
