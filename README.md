@@ -1,5 +1,5 @@
 # PLC_Projects
-PLC projects in Siemens TIA Portal and Beckhoff TwinCAT 3 – automation Student.
+PLC projects in Siemens TIA Portal and Beckhoff TwinCAT 3 – Automation Student.
 
 ## Projects
 - [P2 – ProcesRegulering / Process Control](Procesregulering-2)
