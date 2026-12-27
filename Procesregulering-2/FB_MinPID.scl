@@ -1,0 +1,244 @@
+﻿FUNCTION_BLOCK "FB_MinPID"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Manuel : Bool;   // TRUE = manuel drift, FALSE = auto (PID regulerer)
+      U_Man : Real;   // Manuelt styresignal i % (bruges når Manuel = TRUE)
+      Enable : Bool;   // Tænder regulatoren. FALSE betyder U = 0 og nulstilling
+      PV : Real;   // Procesværdien, altså det målte (f.eks. liter, flow)
+      SP : Real;   // Setpunktet, det ønskede, i samme enhed som PV
+      Kp : Real := 2.0;   // Proportionalforstærkning
+      Ki : Real := 0.5;   // I-forstærkning, kun matematisk form
+      Ts : Real := 0.05;   // Samplingstid i sekunder, skal passe med OB30 (0,05 s)
+      Kd : Real := 1.0;   // D-forstærkning, bruges kun i matematisk form
+      Direkte : Bool;   // TRUE: U stiger, når PV stiger (ventil). FALSE: invers (pumpe)
+      P_Til : Bool := TRUE;   // Slår led til eller fra
+      I_Til : Bool := TRUE;   // Slår led til eller fra
+      D_Til : Bool;   // Slår led til eller fra
+      Frys : Bool;   // Holder U på sidste værdi
+      Begraens : Bool := TRUE;   // Slår begrænsning af U til (giver anti-windup)
+      U_Min : Real;   // Nedre grænse for U i %
+      U_Max : Real := 100.0;   // Øvre grænse for U i %
+      Teknisk : Bool := TRUE;   // TRUE: Kp, Ti, Td (industriform). FALSE: Kp, Ki, Kd
+      Ti : Real;   // Integraltid i sekunder (teknisk form)
+      Td : Real;   // Differentialtid i sekunder (teknisk form)
+      D_paa_PV : Bool;   // TRUE: D-leddet regner på PV (intet spark ved SP-spring). FALSE: på fejlen e
+   END_VAR
+
+   VAR_OUTPUT 
+      U : Real;   // Styresignal ud til aktuatoren i %
+   END_VAR
+
+   VAR 
+      U1 : Real;   // Forrige U (efter begrænsning)
+      e1 : Real;   // Fejlen 1 sample tilbage
+      e0 : Real;   // Fejlen 2 samples tilbage
+      ePV1 : Real;   // PV-"fejlen" 1 og 2 samples tilbage, til D på PV
+      ePV0 : Real;   // PV-"fejlen" 1 og 2 samples tilbage, til D på PV
+   END_VAR
+
+   VAR_TEMP 
+      U2 : Real;   // nyt U, beregnet i denne cyklus
+      e2 : Real;   // Fejlen nu
+      P_Led : Real;   // P-leddets bidrag til U i denne cyklus
+      I_Led : Real;   // I-leddets bidrag til U i denne cyklus
+      D_Led : Real;   // D-leddets bidrag til U i denne cyklus
+      ePV2 : Real;   // PV-Fejl nu
+      d2E : Real;   // Ændring af hældning, bruges af D-led
+   END_VAR
+
+
+BEGIN
+	// Version 2.0, dato 24.11.2026 - Nyt: Enable (hviletilstand) og Manuel/auto, begge stødfri
+	//  FB_MinPID - min egen PID-regulator (hastighedsform / velocity form)
+	//  Grundidé: Nyt U = gammelt U + en lille ændring
+	//            U2 = U1 + P-led + I-led + D-led
+	//
+	//  Kaldes i OB30 (Cyclic interrupt) hvert 50 ms  ->  Ts = 0,05 s
+	//  OB30 er vigtig: formlerne antager, at der går PRÆCIS lige lang tid
+	//  mellem hver beregning. Ts SKAL passe med OB30's cyklustid.
+	//
+	//  Navne:  e2 = fejl nu,  e1 = fejl for 1 sample siden,
+	//          e0 = fejl for 2 samples siden
+	//          U2 = nyt U,    U1 = forrige U
+	//
+	//  Static = HUSKES til næste kald (U1, e1, e0, ePV1, ePV0)
+	//  Temp   = GLEMMES efter hvert kald (U2, e2, ePV2, d2E, P_Led, I_Led, D_Led)
+	// =====================================================================
+	// 
+	// TRIN 4: Fejlen - direkte eller invers
+	//   Invers   (e = SP - PV): PV stiger -> U falder. Fx PUMPE:
+	//            mere pumpe giver mere tryk, så for højt tryk -> mindre pumpe.
+	//   Direkte  (e = PV - SP): PV stiger -> U stiger. Fx VENTIL i afløbet:
+	//            mere åben giver mindre tryk, så for højt tryk -> åbn mere.
+	//   Én Bool er nok: TRUE = direkte, FALSE = automatisk invers (ELSE).
+	//   Forkert retning ses tydeligt: U løber til 0 % eller 100 % og bliver der.
+	//
+	//   ePV = fejlen beregnet med SP = 0  ->  +PV (direkte) / -PV (invers).
+	//   Den bruges, når D-leddet skal sample på PV i stedet for på e.
+	// ---------------------------------------------------------------------
+	IF #Direkte THEN
+	    #e2 := #PV - #SP;     // Direkte (ventil): PV stiger -> U stiger
+	    #ePV2 := #PV;         // "Fejl" med SP = 0 -> +PV
+	ELSE
+	    #e2 := #SP - #PV;     // Invers (pumpe): PV stiger -> U falder
+	    #ePV2 := - #PV;       // "Fejl" med SP = 0 -> -PV
+	END_IF;
+	
+	
+	// HVILETILSTAND (Enable = FALSE): regulatoren er "parkeret".
+	//   U = 0 %, så aktuatoren står stille, og U1 = 0, så den starter fra stilstand.
+	//   e1/e0 og ePV1/ePV0 sættes til fejlen NU, så P- og D-leddet giver 0
+	//   ved opstart -> stødfri opstart (intet spark), kun I-leddet starter blødt.
+	//   RETURN springer resten af blokken over.
+	IF NOT #Enable THEN
+	    #U := 0.0;
+	    #U1 := 0.0;
+	    #e1 := #e2;
+	    #e0 := #e2;
+	    #ePV1 := #ePV2;
+	    #ePV0 := #ePV2;
+	    
+	    RETURN;
+	END_IF;
+	
+	//Manuel Funktion stødfri overgang manuel → auto
+	//
+	// MANUEL DRIFT (Manuel = TRUE): operatøren styrer U direkte.
+	//   U = U_Man, så aktuatoren kører på den manuelle værdi.
+	//   U1 = U_Man, så regulatoren starter fra den manuelle værdi,
+	//   når der skiftes til auto (ikke fra 0).
+	//   e1/e0 og ePV1/ePV0 sættes til fejlen NU -> intet P-/D-spark ved skiftet.
+	//   = stødfri overgang manuel -> auto (bumpless transfer).
+	//   RETURN springer PID-beregningen over.
+	
+	IF #Manuel THEN
+	    #U := #U_Man;
+	    #U1 := #U_Man;
+	    #e1 := #e2;
+	    #e0 := #e2;
+	    #ePV1 := #ePV2;
+	    #ePV0 := #ePV2;
+	    RETURN;
+	END_IF;
+	
+	
+	// ---------------------------------------------------------------------
+	// TRIN 7: Hvad skal D-leddet regne på - fejlen e eller PV?
+	//   d2E = "ændringen af ændringen" = (e2 - e1) - (e1 - e0) = e2 - 2*e1 + e0
+	//   Fordi vi bruger hastighedsformen (U2 = U1 + ÆNDRINGER), skal D-leddet
+	//   bruge ændringen af hældningen - derfor kommer e1 med to gange.
+	//
+	//   D på e : et SP-spring giver et kæmpe "D-spark" i U i én sample
+	//            (eks: Kd=1, Ts=0,1, spring 10 -> +100 og straks -100 igen).
+	//   D på PV: SP er ikke med i D-leddet -> intet spark ved SP-spring.
+	//            Forstyrrelser (ændringer i PV) reguleres stadig lige så godt.
+	// ---------------------------------------------------------------------
+	IF #D_paa_PV THEN
+	    #d2E := #ePV2 - 2.0 * #ePV1 + #ePV0;   // D på PV - skåner pumpe/ventil
+	ELSE
+	    #d2E := #e2 - 2.0 * #e1 + #e0;         // D på fejlen e - giver D-spark
+	END_IF;
+	
+	
+	// ---------------------------------------------------------------------
+	// TRIN 5: Beregn leddene hver for sig, så de kan slås til og fra
+	//   Først nulstilles alle tre. Et led der er slået FRA, bliver så 0
+	//   og lægger ikke noget til U.
+	// ---------------------------------------------------------------------
+	#P_Led := 0.0;
+	#I_Led := 0.0;
+	#D_Led := 0.0;
+	
+	// P-leddet: reagerer kun når fejlen ÆNDRER sig (e2 - e1).
+	//   Eks: Kp=2, fejlen går fra 0 til 10 -> U springer 20 én gang og
+	//   bliver så stående. P alene kan derfor ikke fjerne en fast restfejl.
+	//   P-leddet er ens i begge former (matematisk og teknisk).
+	IF #P_Til THEN
+	    #P_Led := #Kp * (#e2 - #e1);
+	END_IF;
+	
+	
+	// ---------------------------------------------------------------------
+	// TRIN 6: Matematisk eller teknisk PID
+	//   I-leddet bruger e2 SELV (ikke ændringen). Så længe der ER en fejl,
+	//   lægges der lidt til U hver sample - indtil fejlen er væk.
+	//   Når fejlen er 0, stopper I-leddet, men det HUSKER hvad det har lagt til.
+	//   Eks: Ts=0,1, Ki=0,5, e=10 -> +0,5 pr. sample = +5 % pr. sekund.
+	// ---------------------------------------------------------------------
+	IF NOT #Teknisk THEN
+	    // MATEMATISK (Kp, Ki, Kd): hvert led har sin egen forstærkning.
+	    //   + Leddene er uafhængige - ændrer du Kp, ændres kun P-leddet.
+	    //   - Ki og Kd har ingen fysisk betydning; Ziegler-Nichols giver
+	    //     Kp, Ti, Td som skal omregnes: Ki = Kp/Ti og Kd = Kp*Td
+	    IF #I_Til THEN
+	        #I_Led := #Ts * #Ki * #e2;                 // I-led: Ts*Ki*e2
+	    END_IF;
+	    IF #D_Til THEN
+	        #D_Led := #Kd / #Ts * #d2E;                // D-led: Kd/Ts*(e2-2e1+e0)
+	    END_IF;
+	ELSE
+	    // TEKNISK (Kp, Ti, Td): Kp ganges på ALLE tre led.
+	    //   + Industristandard (fx PID_Compact). Ti og Td er i sekunder,
+	    //     og ZN-værdier kan bruges direkte.
+	    //   - Ændrer du Kp, ændres alle tre led. Slås P fra, ganger Kp
+	    //     stadig på I og D.
+	    IF #I_Til AND #Ti > 0.0 THEN                   // Ti > 0: undgå division med 0
+	        #I_Led := #Kp * #Ts / #Ti * #e2;           // I-led: Kp*Ts/Ti*e2
+	    END_IF;
+	    IF #D_Til THEN
+	        #D_Led := #Kp * #Td / #Ts * #d2E;          // D-led: Kp*Td/Ts*(e2-2e1+e0)
+	    END_IF;
+	END_IF;
+	
+	
+	// ---------------------------------------------------------------------
+	// TRIN 8a: Frys samplingen
+	//   Frys = TRUE -> ingen ny beregning, U holdes på sidste værdi.
+	//   Historikken gemmes stadig nederst, så der ikke kommer et spark,
+	//   når frys slås fra igen.
+	// ---------------------------------------------------------------------
+	IF #Frys THEN
+	    #U2 := #U1;                                    // U står stille
+	ELSE
+	    #U2 := #U1 + #P_Led + #I_Led + #D_Led;         // Nyt U = gammelt U + P + I + D
+	END_IF;
+	
+	
+	// ---------------------------------------------------------------------
+	// TRIN 8b: Begræns U mellem U_Min og U_Max (ingen over-/underrun)
+	//   Hvorfor?
+	//   1) Pumpen/ventilen kan ikke mere end 100 % eller mindre end 0 %.
+	//   2) Analogudgangen kan gå i overløb (Int max 32767).
+	//   3) WINDUP: uden begrænsning løb U op på 454 % i PLCSIM. Så skal U
+	//      først tælle hele vejen ned til 100, før pumpen reagerer
+	//      -> stort oversving. (Billede: foden 30 cm ned i gulvet.)
+	//   Fordi U1 gemmes EFTER begrænsningen, husker regulatoren kun den
+	//   begrænsede værdi = ANTI-WINDUP.
+	// ---------------------------------------------------------------------
+	IF #Begraens THEN
+	    IF #U2 > #U_Max THEN
+	        #U2 := #U_Max;                             // Loft  (fx 100 %)
+	    ELSIF #U2 < #U_Min THEN
+	        #U2 := #U_Min;                             // Gulv  (fx 0 %)
+	    END_IF;
+	END_IF;
+	
+	
+	// ---------------------------------------------------------------------
+	// GEM TIL NÆSTE SAMPLE - rækkefølgen er vigtig!
+	//   Det er en kø, hvor alle rykker én plads:  e0 <- e1 <- e2
+	
+	//   Disse linjer skal stå EFTER beregningen, fordi U2-formlen skal
+	//   bruge de gamle værdier.
+	// ---------------------------------------------------------------------
+	#U1 := #U2;           // Gem U (efter begrænsning = anti-windup)
+	#e0 := #e1;           // Gem gammel fejl (2 samples tilbage) - FØR e1 overskrives
+	#e1 := #e2;           // Gem fejl (1 sample tilbage)
+	#ePV0 := #ePV1;       // Gem gammel PV-fejl - FØR ePV1 overskrives
+	#ePV1 := #ePV2;       // Gem PV-fejl
+	
+	// U2 er Temp og glemmes. U er Output - det kan OB30, HMI og pumpen se.
+	#U := #U2;            // Send U ud af blokken
+END_FUNCTION_BLOCK
+
